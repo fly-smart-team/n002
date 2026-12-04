@@ -55,7 +55,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .stops{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;background:var(--card2);border:1px solid var(--line);border-radius:20px;padding:6px}
 .stops button{border:0;background:transparent;border-radius:15px;padding:12px 8px;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:1px;color:var(--muted)}
 .stops button b{font-size:17px;color:var(--ink);white-space:nowrap}
-.stops button span{text-align:center}
+.stops button span{text-align:center;word-break:keep-all;font-size:11px;line-height:1.3}
 .stops button span{font-size:12px}
 .stops button[aria-pressed="true"]{background:var(--accent);color:#fff;box-shadow:0 6px 18px rgb(255 107 129 / .3)}
 .stops button[aria-pressed="true"] b{color:#fff}
@@ -66,7 +66,8 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 
 /* 다음 버스 카드 */
 .hero{background:var(--card);border:1px solid var(--line);border-radius:26px;padding:22px 20px 20px;display:flex;flex-direction:column;gap:6px}
-.hero .lbl{color:var(--muted);font-size:14px;font-weight:500}
+.hero .lbl{color:var(--muted);font-size:14px;font-weight:500;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.refresh{border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer}
 .hero .row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .badge{display:inline-flex;align-items:center;justify-content:center;min-width:52px;padding:3px 10px;border-radius:9px;font-weight:900;font-size:17px;color:#0b1120;background:var(--rc)}
 .badge.sm{min-width:40px;font-size:13px;padding:2px 7px;border-radius:7px}
@@ -349,18 +350,24 @@ const liveOf = (stop) => LIVES[stop] || (LIVES[stop] = { data:null, at:0, err:fa
 function liveFor(rr){
   if (rr.official) return null;                     // 074번은 시간표
   const L = liveOf(rr.stop);
-  if (!L.data || Date.now()-L.at > 5*60e3) return null;
-  const age = L.data.age ? L.data.age/60 : 0;       // 수집 데이터로 대신 응답한 경우
+  if (!L.data || Date.now()-L.at > 5*60e3 || Date.now()-L.base > 10*60e3) return null;   // 오래된 정보는 쓰지 않음
+  // 받은 뒤 지난 시간만큼 도착 예정 분을 줄임 (받은 시각 = 서버 조회 시각, 수집 데이터면 그만큼 더 이전)
+  const elapsed = (Date.now() - L.base) / 60000;
   const b = (L.data.buses||[]).find(x => norm(x.route) === norm(rr.key||rr.id));
   if (!b) return [];
   return [[b.predict1,b.stops1],[b.predict2,b.stops2]].filter(([p])=>p!=='' && p!=null)
-    .map(([p,s])=>({ m:Math.max(0, Math.round(Number(p)-age)), stops:Number(s) }));
+    .map(([p,s])=>({ m:Number(p) - elapsed, stops:Number(s) }))
+    .filter(x => x.m > -1.5)                            // 이미 지나갔을 버스는 뺌
+    .map(x => ({ m:Math.max(0, Math.round(x.m)), stops:x.stops }));
 }
 async function pullLive(){
   if (!LIVE_URL || document.hidden) return;
   const stop = state.stop; const L = liveOf(stop);
   try { const res = await fetch(`${LIVE_URL}?stop=${stop}`, { cache:'no-store' }); const j = await res.json();
-        if (j.ok === false && !j.buses) throw new Error(j.error||'fail'); L.data = j; L.at = Date.now(); L.err = false; }
+        if (j.ok === false && !j.buses) throw new Error(j.error||'fail');
+        const srv = j.updated ? Date.parse(j.updated) : NaN;           // 서버가 버스 API를 부른 시각
+        L.data = j; L.at = Date.now(); L.err = false;
+        L.base = (!isNaN(srv) && srv <= L.at + 5000 ? srv : L.at) - (j.age||0)*1000; }
   catch(e){ L.err = true; }
   render();
 }
@@ -415,7 +422,9 @@ function render(){
   // 다음 버스
   const { up, fq } = upcoming(d, now);
   const [a, b, c] = up;
-  let h = `<span class="lbl">${S.name} 출발 · ${d.name}</span>`;
+  const LS = liveOf(S.no), fresh = LS.data ? Math.max(0, Math.round((Date.now()-LS.base)/1000)) : null;
+  const freshTxt = fresh==null ? (LS.err ? '실시간 연결 안 됨' : '실시간 불러오는 중') : fresh < 60 ? `실시간 ${fresh}초 전 정보` : `실시간 ${Math.round(fresh/60)}분 전 정보`;
+  let h = `<span class="lbl">${S.name} 출발 · ${d.name}<button class="refresh" id="refresh" type="button" aria-label="실시간 새로고침">↻ ${freshTxt}</button></span>`;
   if (a) {
     const mins = (x) => x.m<=1 ? '곧 도착' : `${x.m}<small>분 후</small>`;
     const where = (x) => x.live ? `${x.stops}정거장 전` : (x.rr.official ? '시간표 기준' : '통계 예상');
@@ -462,7 +471,7 @@ function render(){
 
   const lv = liveFor(r), L = liveOf(r.stop);
   $('livebar').hidden = !!r.official;
-  if (!r.official) $('livebar').innerHTML = `<span class="k">${rno(r)}번 실시간${L.data && L.data.age>=120 ? ` · ${Math.round(L.data.age/60)}분 전 수집 기준` : ''}</span>` + (
+  if (!r.official) $('livebar').innerHTML = `<span class="k">${rno(r)}번 실시간${L.data && Date.now()-L.base >= 120000 ? ` · ${Math.round((Date.now()-L.base)/60000)}분 전 정보 기준` : ''}</span>` + (
     lv === null ? `<span class="left">${L.err ? '실시간 정보를 불러오지 못했습니다.' : '불러오는 중…'}</span>`
     : !lv.length ? `<span class="left">지금은 도착 정보가 없습니다.</span>`
     : lv.map(x=>`<b class="num">${x.m<=1?'곧 도착':`${x.m}분`}<small>${x.stops}정거장 전</small></b>`).join(''));
@@ -518,7 +527,12 @@ render(); pullLive(); pullSubway();
 setInterval(render, 1000);
 setInterval(pullLive, 60000);
 setInterval(pullSubway, 60000);
-document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) { pullLive(); pullSubway(); } });
+const wake = () => { if (!document.hidden) { render(); pullLive(); pullSubway(); } };
+document.addEventListener('visibilitychange', wake);
+window.addEventListener('pageshow', wake);
+window.addEventListener('focus', wake);
+window.addEventListener('online', wake);
+$('hero').addEventListener('click', e=>{ if (e.target.closest('#refresh')) { pullLive(); pullSubway(); } });
 
 // ── 설치 ──
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
