@@ -13,7 +13,8 @@
  *  1) 기존 Code.gs 내용을 전부 지우고 이 코드 붙여넣기
  *  2) SERVICE_KEY에 data.go.kr 일반 인증키, SUBWAY_KEY에 서울 실시간 지하철 인증키 입력
  *  3) 함수 선택에서 setup 실행 → 로그에서 찾은 정류장 이름·번호 확인
- *  4) 웹 앱을 이미 배포했다면: 배포 → 배포 관리 → 연필 → 버전 '새 버전' → 배포
+ *  4) 처음 한 번 installTrim 실행 (raw 탭 자동 정리 예약)
+ *  5) 웹 앱을 이미 배포했다면: 배포 → 배포 관리 → 연필 → 버전 '새 버전' → 배포
  *
  * 하루 호출 한도(개발계정 1,000회)에 맞춰 정류장 수에 따라 수집 간격을 자동으로 늘립니다.
  * 운영계정으로 한도를 올리면 DAILY_BUDGET만 바꾸면 됩니다.
@@ -31,6 +32,7 @@ const CONFIG = {
   ACTIVE_START: 5 * 60,       // 05:00부터
   ACTIVE_END: 24 * 60 + 30,   // 다음날 00:30까지
   DAILY_BUDGET: 860,          // 수집에 쓸 하루 호출 수
+  RAW_KEEP_DAYS: 14,          // raw 탭은 최근 14일만 보관 (시간표 계산은 passes 탭을 씀)
   LIVE_BUDGET: 250,           // 실시간 웹 앱이 직접 API를 부를 수 있는 하루 횟수 (수집 약 700회 + 250 < 1,000. 넘으면 수집 데이터로 응답)
   LIVE_CACHE_SEC: 60,         // 같은 정류장 실시간 응답을 재사용하는 시간
   // ── 경의중앙선 탄현역 실시간 (서울 열린데이터광장 '실시간 지하철 인증키', 하루 1,000회) ──
@@ -89,6 +91,7 @@ function setup() {
 
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('poll').timeBased().everyMinutes(1).create();
+  ScriptApp.newTrigger('trimRaw').timeBased().atHour(3).nearMinute(30).everyDays(1).inTimezone('Asia/Seoul').create();
   Logger.log('설치 완료.');
   poll(true);
 }
@@ -129,10 +132,18 @@ function poll(force) {
   if (!list.length) { Logger.log('정류장 목록이 없습니다. setup을 실행하세요.'); return; }
   const interval = intervalFor_(list.length);
   if (force !== true && (m < CONFIG.ACTIVE_START || m > CONFIG.ACTIVE_END)) return;
-  list.forEach((st, k) => {
-    if (force !== true && mins % interval !== k % interval) return;
-    try { pollStation_(st, now); } catch (e) { Logger.log(`${st.name} 오류: ${e}`); }
-  });
+  const due = list.filter((st, k) => force === true || mins % interval === k % interval);
+  if (!due.length) return;
+  // raw 정리(trimRaw)와 동시에 시트를 고치지 않도록 잠금
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) { Logger.log('raw 정리 중이라 이번 수집은 건너뜁니다.'); return; }
+  try {
+    due.forEach(st => {
+      try { pollStation_(st, now); } catch (e) { Logger.log(`${st.name} 오류: ${e}`); }
+    });
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function pollStation_(st, now) {
@@ -344,6 +355,57 @@ function findStopOnRoute_(routeNo, trip) {
   Logger.log(`[${trip.label}] 노선 ${routeNo}: 찾지 못함 (노선 ${routes.map(r => r.routeName + '/' + (r.regionName || '')).join(', ')}) ` +
     `출발지 후보: ${fromHits.join(', ') || '없음'} / 목적지 후보: ${toHits.join(', ') || '없음'}`);
   return null;
+}
+
+// ───────── raw 탭 정리: 오래된 기록 자동 삭제 (매일 새벽 3시 반) ─────────
+// 구글 시트는 파일당 1,000만 칸이 한도라, raw를 계속 쌓으면 수집이 멈춥니다.
+// 처음 한 번은 함수 선택에서 installTrim 을 실행하세요 (매일 정리 예약 + 바로 정리).
+function installTrim() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'trimRaw')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('trimRaw').timeBased().atHour(3).nearMinute(30).everyDays(1).inTimezone('Asia/Seoul').create();
+  Logger.log('매일 03:30 raw 정리를 예약했습니다.');
+  trimRaw();
+}
+
+function trimRaw() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) { Logger.log('다른 작업 중이라 다음에 정리합니다.'); return; }
+  try {
+    const sh = SpreadsheetApp.getActive().getSheetByName(RAW);
+    if (!sh) return;
+    const cutoff = new Date(Date.now() - CONFIG.RAW_KEEP_DAYS * 86400000);
+    const last = sh.getLastRow();
+    if (last < 3) return;
+    // 기록은 시간순으로 쌓이므로, cutoff보다 새로운 첫 줄을 이분 탐색으로 찾음
+    const timeAt = (row) => toDate_(sh.getRange(row, 1).getValue());
+    let lo = 2, hi = last + 1;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const t = timeAt(mid);
+      if (t && t < cutoff) lo = mid + 1; else hi = mid;
+    }
+    let remove = lo - 2;                       // 2행부터 지울 줄 수 (1행은 제목)
+    Logger.log(`raw ${last - 1}줄 중 ${remove}줄 삭제 (${CONFIG.RAW_KEEP_DAYS}일 이전)`);
+    const start = Date.now();
+    while (remove > 0 && Date.now() - start < 4 * 60 * 1000) {
+      const n = Math.min(remove, 50000);
+      sh.deleteRows(2, n);
+      remove -= n;
+      SpreadsheetApp.flush();
+    }
+    if (remove > 0) Logger.log(`시간이 부족해 ${remove}줄은 다음 실행 때 지웁니다.`);
+    Logger.log(`정리 후 raw ${sh.getLastRow() - 1}줄`);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function toDate_(v) {
+  if (v instanceof Date) return v;
+  if (!v) return null;
+  const d = new Date(String(v).replace(' ', 'T') + '+09:00');
+  return isNaN(d) ? null : d;
 }
 
 // ───────── 보조 함수 ─────────
